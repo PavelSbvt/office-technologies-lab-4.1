@@ -1,322 +1,379 @@
+"""Генерация PDF-отчёта по результатам анализа лога зарядного устройства.
+
+Используемые сторонние библиотеки:
+- matplotlib — построение графиков (сохраняются в PNG и вставляются в PDF);
+- reportlab (platypus) — вёрстка PDF-документа, таблицы, стили;
+- core.fonts — регистрация кириллического TTF-шрифта (иначе русский текст
+  в PDF отображается битыми символами, т.к. встроенные шрифты Helvetica не
+  содержат кириллицу).
+"""
+
 import os
+import re
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Image, Table, TableStyle, PageBreak,
+    Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
 )
-from reportlab.lib import colors
 
-from parser.parser import time_to_seconds
 from core.calculations import build_totals
+from core.fonts import FONT_BOLD, FONT_NAME, setup_fonts
+from parser.parser import time_to_seconds
 
 
-def _series(cycle, dt):
-    """Готовит числовые ряды для построения графиков одного цикла."""
-    t0 = time_to_seconds(cycle[0]["Time(h/m/s)"])
-    t = [time_to_seconds(r["Time(h/m/s)"]) - t0 for r in cycle]
-    v = [float(r["Vout(mv)"]) / 1000.0 for r in cycle]
-    i = [abs(float(r["Iout(mA)"])) / 1000.0 for r in cycle]
+def _fmt_hms(seconds):
+    """Форматирует длительность в виде ч:мм:сс."""
+    seconds = int(round(seconds))
+    return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+
+def _series(rows, dt):
+    """Готовит числовые ряды для построения графиков по набору строк Data.
+
+    Возвращает: t (с), v (В), i (А, модуль), p (Вт), cap (А·ч),
+    energy (Вт·ч, интеграл мощности методом трапеций), exttmp, inTmp,
+    vin (В), iin (А), cells {имя: [В]}.
+    """
+    t0 = time_to_seconds(rows[0]["Time(h/m/s)"])
+    t = [time_to_seconds(r["Time(h/m/s)"]) - t0 for r in rows]
+    v = [float(r["Vout(mv)"]) / 1000.0 for r in rows]
+    i = [abs(float(r["Iout(mA)"])) / 1000.0 for r in rows]
     p = [vi * ii for vi, ii in zip(v, i)]
-    cap = [float(r["Capa(mah)"]) / 1000.0 for r in cycle]
-    energy = []
-    e = 0.0
-    for vi, ii in zip(v, i):
-        e += vi * ii * dt / 3600.0
-        energy.append(e)
-    return t, v, i, p, cap, energy
+    cap = [float(r["Capa(mah)"]) / 1000.0 for r in rows]
+    # Интеграл мощности по времени (метод трапеций), Вт·ч
+    energy = [0.0]
+    for a, b in zip(p, p[1:]):
+        energy.append(energy[-1] + (a + b) / 2.0 * dt / 3600.0)
+    exttmp = [float(r["exttmp(C)"]) for r in rows]
+    intmp = [float(r["inTmp(C)"]) for r in rows]
+    vin = [float(r["Vin(mv)"]) / 1000.0 for r in rows]
+    iin = [abs(float(r["Iin(mA)"])) / 1000.0 for r in rows]
+    import re  # добавить в импорты report.py, если ещё нет
+
+    cell_keys = sorted(
+        (k for k in rows[0] if re.fullmatch(r"B\d+\(mv\)", k)),
+        key=lambda k: int(re.search(r"\d+", k).group()),
+    )
+
+    cells = {k: [float(r[k]) / 1000.0 for r in rows] for k in cell_keys}
+    return {"t": t, "v": v, "i": i, "p": p, "cap": cap, "energy": energy,
+            "exttmp": exttmp, "intmp": intmp, "vin": vin, "iin": iin,
+            "cells": cells}
+
+
+def _save(fig, out_dir, name, paths):
+    """Сохраняет фигуру в PNG и закрывает её; путь добавляет в список paths."""
+    path = os.path.join(out_dir, name)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    paths.append(path)
+
+
+def _plot_vi(s, title, out_dir, name, paths):
+    """График: напряжение (левая Y) и модуль тока (правая Y) от времени."""
+    fig, ax1 = plt.subplots(figsize=(10, 4))
+    ax1.plot(s["t"], s["v"], "b-")
+    ax1.set_xlabel("Время, с")
+    ax1.set_ylabel("Напряжение, В", color="b")
+    ax1.tick_params(axis="y", labelcolor="b")
+    ax2 = ax1.twinx()
+    ax2.plot(s["t"], s["i"], "r-")
+    ax2.set_ylabel("Ток, А", color="r")
+    ax2.tick_params(axis="y", labelcolor="r")
+    ax1.set_title(title)
+    fig.tight_layout()
+    _save(fig, out_dir, name, paths)
 
 
 def save_cycle_plots(cycle, index, dt, out_dir):
-    """Сохраняет набор графиков для одного цикла и возвращает список путей."""
+    """Сохраняет набор графиков для одного цикла; возвращает список путей."""
     os.makedirs(out_dir, exist_ok=True)
-    t, v, i, p, cap, energy = _series(cycle, dt)
+    s = _series(cycle, dt)
     paths = []
+    tag = f"cycle_{index}"
 
-    fig, ax1 = plt.subplots(figsize=(10, 4))
-    ax1.plot(t, v, "b-", label="V")
-    ax1.set_xlabel("Время, с")
-    ax1.set_ylabel("Напряжение, В", color="b")
-    ax2 = ax1.twinx()
-    ax2.plot(t, i, "r-", label="|I|")
-    ax2.set_ylabel("Ток, А", color="r")
-    ax1.set_title(f"Цикл {index}: напряжение и ток")
-    fig.tight_layout()
-    path = f"{out_dir}/cycle_{index}_vi.png"
-    fig.savefig(path)
-    plt.close(fig)
-    paths.append(path)
+    _plot_vi(s, f"Цикл {index}: напряжение и ток батареи", out_dir,
+             f"{tag}_vi.png", paths)
 
     fig, ax = plt.subplots(figsize=(10, 4))
-    ax.plot(t, p, "k-")
+    ax.plot(s["t"], s["p"], "k-")
     ax.set_xlabel("Время, с")
     ax.set_ylabel("Мощность, Вт")
-    ax.set_title(f"Цикл {index}: мощность")
+    ax.set_title(f"Цикл {index}: мощность на батарее")
     fig.tight_layout()
-    path = f"{out_dir}/cycle_{index}_p.png"
-    fig.savefig(path)
-    plt.close(fig)
-    paths.append(path)
+    _save(fig, out_dir, f"{tag}_p.png", paths)
 
     fig, ax1 = plt.subplots(figsize=(10, 4))
-    ax1.plot(t, cap, "g-")
+    ax1.plot(s["t"], s["cap"], "g-")
     ax1.set_xlabel("Время, с")
     ax1.set_ylabel("Ёмкость, А·ч", color="g")
+    ax1.tick_params(axis="y", labelcolor="g")
     ax2 = ax1.twinx()
-    ax2.plot(t, energy, "m-")
+    ax2.plot(s["t"], s["energy"], "m-")
     ax2.set_ylabel("Энергия, Вт·ч", color="m")
+    ax2.tick_params(axis="y", labelcolor="m")
     ax1.set_title(f"Цикл {index}: ёмкость и энергия")
     fig.tight_layout()
-    path = f"{out_dir}/cycle_{index}_ce.png"
-    fig.savefig(path)
-    plt.close(fig)
-    paths.append(path)
+    _save(fig, out_dir, f"{tag}_ce.png", paths)
 
-    exttmp = [float(r["exttmp(C)"]) for r in cycle]
-    if max(exttmp) > 0:
+    # Температура батареи — только если поднималась выше нуля
+    # (отрицательная температура = внешний датчик не подключён)
+    if max(s["exttmp"]) > 0:
         fig, ax = plt.subplots(figsize=(10, 4))
-        ax.plot(t, exttmp, "orange")
+        ax.plot(s["t"], s["exttmp"], color="tab:orange")
         ax.set_xlabel("Время, с")
-        ax.set_ylabel("Температура батареи, °C")
-        ax.set_title(f"Цикл {index}: температура")
+        ax.set_ylabel("Температура, °C")
+        ax.set_title(f"Цикл {index}: температура батареи")
         fig.tight_layout()
-        path = f"{out_dir}/cycle_{index}_tmp.png"
-        fig.savefig(path)
-        plt.close(fig)
-        paths.append(path)
+        _save(fig, out_dir, f"{tag}_tmp.png", paths)
 
-    cell_keys = [k for k in cycle[0] if k.startswith("B") and k.endswith("(mv)")]
-    has_cells = any(float(r[k]) > 0 for r in cycle for k in cell_keys)
-    if has_cells:
+    # Напряжения ячеек — только если хотя бы одна ячейка показывала > 0
+    if any(max(vals) > 0 for vals in s["cells"].values()):
         fig, ax = plt.subplots(figsize=(10, 4))
-        for k in cell_keys:
-            ax.plot(t, [float(r[k]) / 1000.0 for r in cycle], label=k)
+        for k, vals in s["cells"].items():
+            if max(vals) > 0:
+                ax.plot(s["t"], vals, label=k[:-5])
         ax.set_xlabel("Время, с")
         ax.set_ylabel("Напряжение ячейки, В")
-        ax.set_title(f"Цикл {index}: ячейки")
-        ax.legend(fontsize=6)
+        ax.set_title(f"Цикл {index}: напряжения ячеек")
+        ax.legend(fontsize=8)
         fig.tight_layout()
-        path = f"{out_dir}/cycle_{index}_cells.png"
-        fig.savefig(path)
-        plt.close(fig)
-        paths.append(path)
+        _save(fig, out_dir, f"{tag}_cells.png", paths)
 
     return paths
 
 
 def save_overall_plots(rows, dt, out_dir):
-    """Строит общие графики за всё время тестирования с устранением разрывов."""
+    """Общие графики за всё тестирование с нормализованной шкалой времени.
+
+    Разрывы устраняются: шаг между соседними записями всегда считается
+    равным dt (допущение из ТЗ), поэтому шкала — просто индекс*N*dt.
+    """
     os.makedirs(out_dir, exist_ok=True)
-
-    # Нормализованное время: накапливаем интервалы, разрывы считаем шагом dt.
-    norm_t = [0]
-    for i in range(1, len(rows)):
-        t_prev = time_to_seconds(rows[i - 1]["Time(h/m/s)"])
-        t_cur = time_to_seconds(rows[i]["Time(h/m/s)"])
-        delta = t_cur - t_prev
-        if delta <= 0 or delta > dt * 2:
-            delta = dt
-        norm_t.append(norm_t[-1] + delta)
-
-    v = [float(r["Vout(mv)"]) / 1000.0 for r in rows]
-    i = [abs(float(r["Iout(mA)"])) / 1000.0 for r in rows]
-    p = [vi * ii for vi, ii in zip(v, i)]
-    cap = [float(r["Capa(mah)"]) / 1000.0 for r in rows]
-    energy = []
-    e = 0.0
-    for vi, ii in zip(v, i):
-        e += vi * ii * dt / 3600.0
-        energy.append(e)
-
+    s = _series(rows, dt)
+    s["t"] = [idx * dt for idx in range(len(rows))]  # нормализованное время
     paths = []
 
-    fig, ax1 = plt.subplots(figsize=(12, 4))
-    ax1.plot(norm_t, v, "b-")
-    ax1.set_ylabel("Напряжение, В", color="b")
-    ax2 = ax1.twinx()
-    ax2.plot(norm_t, i, "r-")
-    ax2.set_ylabel("Ток, А", color="r")
-    ax1.set_title("Общий график: напряжение и ток")
-    fig.tight_layout()
-    path = f"{out_dir}/overall_vi.png"
-    fig.savefig(path)
-    plt.close(fig)
-    paths.append(path)
+    _plot_vi(s, "Напряжение и ток батареи (весь лог)", out_dir,
+             "overall_vi.png", paths)
 
     fig, ax = plt.subplots(figsize=(12, 4))
-    ax.plot(norm_t, p, "k-")
+    ax.plot(s["t"], s["p"], "k-")
+    ax.set_xlabel("Время, с")
     ax.set_ylabel("Мощность, Вт")
-    ax.set_title("Общий график: мощность")
+    ax.set_title("Мощность на батарее (весь лог)")
     fig.tight_layout()
-    path = f"{out_dir}/overall_p.png"
-    fig.savefig(path)
-    plt.close(fig)
-    paths.append(path)
+    _save(fig, out_dir, "overall_p.png", paths)
 
     fig, ax1 = plt.subplots(figsize=(12, 4))
-    ax1.plot(norm_t, cap, "g-")
+    ax1.plot(s["t"], s["cap"], "g-")
+    ax1.set_xlabel("Время, с")
     ax1.set_ylabel("Ёмкость, А·ч", color="g")
+    ax1.tick_params(axis="y", labelcolor="g")
     ax2 = ax1.twinx()
-    ax2.plot(norm_t, energy, "m-")
+    ax2.plot(s["t"], s["energy"], "m-")
     ax2.set_ylabel("Энергия, Вт·ч", color="m")
-    ax1.set_title("Общий график: ёмкость и энергия")
+    ax2.tick_params(axis="y", labelcolor="m")
+    ax1.set_title("Ёмкость и энергия батареи (весь лог)")
     fig.tight_layout()
-    path = f"{out_dir}/overall_ce.png"
-    fig.savefig(path)
-    plt.close(fig)
-    paths.append(path)
+    _save(fig, out_dir, "overall_ce.png", paths)
 
-    cell_keys = [k for k in rows[0] if k.startswith("B") and k.endswith("(mv)")]
-    if any(float(r[k]) > 0 for r in rows for k in cell_keys):
+    if any(max(vals) > 0 for vals in s["cells"].values()):
         fig, ax = plt.subplots(figsize=(12, 4))
-        for k in cell_keys:
-            ax.plot(norm_t, [float(r[k]) / 1000.0 for r in rows], label=k)
+        for k, vals in s["cells"].items():
+            if max(vals) > 0:
+                ax.plot(s["t"], vals, label=k[:-5])
+        ax.set_xlabel("Время, с")
         ax.set_ylabel("Напряжение ячейки, В")
-        ax.set_title("Общий график: ячейки")
-        ax.legend(fontsize=6)
+        ax.set_title("Напряжения ячеек (весь лог)")
+        ax.legend(fontsize=8)
         fig.tight_layout()
-        path = f"{out_dir}/overall_cells.png"
-        fig.savefig(path)
-        plt.close(fig)
-        paths.append(path)
+        _save(fig, out_dir, "overall_cells.png", paths)
 
-    exttmp = [float(r["exttmp(C)"]) for r in rows]
-    intmp = [float(r["inTmp(C)"]) for r in rows]
+    # Температуры: батарея — только если поднималась выше нуля; ЗУ — всегда
     fig, ax = plt.subplots(figsize=(12, 4))
-    if max(exttmp) > 0:
-        ax.plot(norm_t, exttmp, "orange", label="Батарея")
-    ax.plot(norm_t, intmp, "purple", label="Зарядное устройство")
+    if max(s["exttmp"]) > 0:
+        ax.plot(s["t"], s["exttmp"], color="tab:orange", label="Батарея")
+    ax.plot(s["t"], s["intmp"], color="tab:purple", label="Зарядное устройство")
+    ax.set_xlabel("Время, с")
     ax.set_ylabel("Температура, °C")
-    ax.set_title("Общий график: температуры")
+    ax.set_title("Температуры (весь лог)")
     ax.legend(fontsize=8)
     fig.tight_layout()
-    path = f"{out_dir}/overall_tmp.png"
-    fig.savefig(path)
-    plt.close(fig)
-    paths.append(path)
+    _save(fig, out_dir, "overall_tmp.png", paths)
 
-    vin = [float(r["Vin(mv)"]) / 1000.0 for r in rows]
-    iin = [abs(float(r["Iin(mA)"])) / 1000.0 for r in rows]
     fig, ax1 = plt.subplots(figsize=(12, 4))
-    ax1.plot(norm_t, vin, "b-")
+    ax1.plot(s["t"], s["vin"], "b-")
+    ax1.set_xlabel("Время, с")
     ax1.set_ylabel("Напряжение входа, В", color="b")
+    ax1.tick_params(axis="y", labelcolor="b")
     ax2 = ax1.twinx()
-    ax2.plot(norm_t, iin, "r-")
+    ax2.plot(s["t"], s["iin"], "r-")
     ax2.set_ylabel("Ток входа, А", color="r")
-    ax1.set_title("Общий график: вход")
+    ax2.tick_params(axis="y", labelcolor="r")
+    ax1.set_title("Напряжение и ток на входе (весь лог)")
     fig.tight_layout()
-    path = f"{out_dir}/overall_in.png"
-    fig.savefig(path)
-    plt.close(fig)
-    paths.append(path)
+    _save(fig, out_dir, "overall_in.png", paths)
 
     fig, ax = plt.subplots(figsize=(12, 4))
-    ax.plot(norm_t, [vi * ii for vi, ii in zip(vin, iin)], "k-")
-    ax.set_ylabel("Мощность входа, Вт")
-    ax.set_title("Общий график: мощность входа")
+    ax.plot(s["t"], [vi * ii for vi, ii in zip(s["vin"], s["iin"])], "k-")
+    ax.set_xlabel("Время, с")
+    ax.set_ylabel("Мощность, Вт")
+    ax.set_title("Мощность на входе (весь лог)")
     fig.tight_layout()
-    path = f"{out_dir}/overall_pin.png"
-    fig.savefig(path)
-    plt.close(fig)
-    paths.append(path)
+    _save(fig, out_dir, "overall_pin.png", paths)
 
     return paths
 
 
+def _format_value(item):
+    """Форматирует значение параметра Items: пробел перед единицами измерения.
+
+    Для числовых параметров вставляет пробел между значением и единицей;
+    списки (IntRes) печатает через запятую; текстовые — как есть.
+    """
+    value, units = item["value"], item["units"]
+    if isinstance(value, list):
+        text = ", ".join(f"{x:g}" for x in value)
+    elif isinstance(value, float):
+        text = f"{value:g}"
+    else:
+        text = str(value)
+    if units:
+        text += f" {units}"
+    return text
+
+
 def _items_table(items):
-    """Готовит таблицу параметров Items в 4 столбца."""
-    cells = []
-    for it in items:
-        value = it["value"]
-        if isinstance(value, float):
-            value_str = f"{value:g} {it['units']}".strip()
-        else:
-            value_str = f"{value} {it['units']}".strip()
-        cells.append([it["key"], value_str])
+    """Готовит таблицу параметров Items в 4 столбца: парам, знач, парам, знач."""
+    pairs = [[it["key"], _format_value(it)] for it in items]
     rows = []
-    for i in range(0, len(cells), 2):
-        left = cells[i]
-        right = cells[i + 1] if i + 1 < len(cells) else ["", ""]
+    for i in range(0, len(pairs), 2):
+        left = pairs[i]
+        right = pairs[i + 1] if i + 1 < len(pairs) else ["", ""]
         rows.append(left + right)
     return rows
 
 
+def _make_styles():
+    """Стили абзацев на базе кириллического TTF-шрифта."""
+    base = getSampleStyleSheet()
+    styles = {}
+    styles["Title"] = ParagraphStyle(
+        "RptTitle", parent=base["Title"], fontName=FONT_BOLD, fontSize=18)
+    styles["Heading2"] = ParagraphStyle(
+        "RptH2", parent=base["Heading2"], fontName=FONT_BOLD, fontSize=14,
+        spaceBefore=10, spaceAfter=6)
+    styles["Body"] = ParagraphStyle(
+        "RptBody", parent=base["BodyText"], fontName=FONT_NAME, fontSize=9)
+    return styles
+
+
+def _styled_table(data, col_widths, header=True):
+    """Таблица с сеткой и кириллическим шрифтом во всех ячейках."""
+    table = Table(data, colWidths=col_widths)
+    style = [
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("FONTNAME", (0, 0), (-1, -1), FONT_NAME),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("BACKGROUND", (0, 0), (-1, 0 if header else -1), colors.whitesmoke),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]
+    if header:
+        style.append(("FONTNAME", (0, 0), (-1, 0), FONT_BOLD))
+    table.setStyle(TableStyle(style))
+    return table
+
+
 def build_pdf(items, rows, cycles, dt, totals, pdf_path, plots_dir):
-    """Собирает PDF-отчёт по результатам анализа лога."""
+    """Собирает PDF-отчёт по результатам анализа лога.
+
+    :param items: параметры секции Items (+IntRes из End)
+    :param rows: все строки секции Data
+    :param cycles: список рабочих циклов (кусков строк)
+    :param dt: шаг записи, с
+    :param totals: итоговая статистика из core.calculations.build_totals
+    :param pdf_path: путь итогового PDF
+    :param plots_dir: каталог для PNG-графиков
+    """
+    font, font_bold = setup_fonts()
+    styles = _make_styles()
+
     doc = SimpleDocTemplate(pdf_path, pagesize=A4,
                             leftMargin=1.5 * cm, rightMargin=1.5 * cm,
                             topMargin=1.5 * cm, bottomMargin=1.5 * cm)
-    styles = getSampleStyleSheet()
     story = []
 
     story.append(Paragraph("Отчёт по тестированию аккумулятора", styles["Title"]))
     story.append(Spacer(1, 10))
 
+    # --- Секция Items -------------------------------------------------------
     story.append(Paragraph("Параметры тестирования (Items)", styles["Heading2"]))
     items_rows = _items_table(items)
-    table = Table(items_rows, colWidths=[4.5 * cm, 4.5 * cm, 4.5 * cm, 4.5 * cm])
-    table.setStyle(TableStyle([
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-        ("BACKGROUND", (0, 0), (-1, -1), colors.whitesmoke),
-    ]))
-    story.append(table)
+    story.append(_styled_table(items_rows, [4.5 * cm] * 4, header=False))
     story.append(Spacer(1, 10))
 
+    # --- Итоговые показатели ------------------------------------------------
     story.append(Paragraph("Итоговые показатели", styles["Heading2"]))
+    spread_note = lambda sp: (f", разброс {sp:.1f}%" if sp > 0 else "")
     summary_rows = [
         ["Параметр", "Значение"],
-        ["Разрядная ёмкость (среднее)", f"{totals['cap_dsc_avg']:.3f} А·ч (разброс {totals['cap_dsc_spread']:.1f}%)"],
-        ["Зарядная ёмкость (среднее)", f"{totals['cap_chg_avg']:.3f} А·ч (разброс {totals['cap_chg_spread']:.1f}%)"],
-        ["Разрядная энергия (среднее)", f"{totals['ene_dsc_avg']:.3f} Вт·ч (разброс {totals['ene_dsc_spread']:.1f}%)"],
-        ["Зарядная энергия (среднее)", f"{totals['ene_chg_avg']:.3f} Вт·ч (разброс {totals['ene_chg_spread']:.1f}%)"],
-        ["Длительность полного заряда", f"{totals['time_chg_avg']:.0f} с (разброс {totals['time_chg_spread']:.1f}%)"],
-        ["Длительность полного разряда", f"{totals['time_dsc_avg']:.0f} с (разброс {totals['time_dsc_spread']:.1f}%)"],
-        ["Циклов заряда (всего / полных)", f"{totals['cyc_chg']} / {totals['cyc_chg_full']}"],
-        ["Циклов разряда (всего / полных)", f"{totals['cyc_dsc']} / {totals['cyc_dsc_full']}"],
-        ["Общая длительность тестирования", f"{totals['time_total']:.0f} с"],
+        ["Разрядная ёмкость CapDsc (среднее)",
+         f"{totals['cap_dsc_avg_mah']:.0f} mAh{spread_note(totals['cap_dsc_spread'])}"],
+        ["Зарядная ёмкость CapChg (среднее)",
+         f"{totals['cap_chg_avg_mah']:.0f} mAh{spread_note(totals['cap_chg_spread'])}"],
+        ["Разрядная энергия EneDsc (среднее)",
+         f"{totals['ene_dsc_avg_mwh']:.0f} mWh{spread_note(totals['ene_dsc_spread'])}"],
+        ["Зарядная энергия EneChg (среднее)",
+         f"{totals['ene_chg_avg_mwh']:.0f} mWh{spread_note(totals['ene_chg_spread'])}"],
+        ["Длительность полного цикла заряда TimeChg",
+         f"{_fmt_hms(totals['time_chg_avg'])} (с){spread_note(totals['time_chg_spread'])}"],
+        ["Длительность полного цикла разряда TimeDsc",
+         f"{_fmt_hms(totals['time_dsc_avg'])} (с){spread_note(totals['time_dsc_spread'])}"],
+        ["Циклов заряда CycChg (факт / полных)",
+         f"{totals['cyc_chg']} / {totals['cyc_chg_full']}"],
+        ["Циклов разряда CycDsc (факт / полных)",
+         f"{totals['cyc_dsc']} / {totals['cyc_dsc_full']}"],
+        ["Общая продолжительность TimeTotal",
+         f"{_fmt_hms(totals['time_total'])} (с)"],
     ]
-    table = Table(summary_rows, colWidths=[9 * cm, 9 * cm])
-    table.setStyle(TableStyle([
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-        ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
-    ]))
-    story.append(table)
+    story.append(_styled_table(summary_rows, [9 * cm, 9 * cm]))
     story.append(PageBreak())
 
-    for idx, cycle in enumerate(cycles):
-        info = totals["summaries"][idx]
+    # --- Циклы: сводные таблицы + графики -----------------------------------
+    kind_ru = {"charge": "заряд", "discharge": "разряд"}
+    for idx, cycle in enumerate(cycles, start=1):
+        info = totals["summaries"][idx - 1]
         story.append(Paragraph(
-            f"Цикл {idx + 1} ({info['kind']})",
-            styles["Heading2"],
-        ))
+            f"Цикл {idx} ({kind_ru[info['kind']]})", styles["Heading2"]))
         cycle_rows = [
             ["Показатель", "Значение"],
-            ["Длительность", f"{info['duration_s']} с"],
-            ["Начальное напряжение", f"{info['v_start']:.3f} В"],
-            ["Конечное напряжение", f"{info['v_end']:.3f} В"],
-            ["Ёмкость", f"{info['cap_ah']:.3f} А·ч"],
-            ["Энергия", f"{info['energy_wh']:.3f} Вт·ч"],
+            ["Длительность цикла",
+             f"{_fmt_hms(info['duration_s'])} (с)"],
+            ["Начальное напряжение на батарее", f"{info['v_start']:.3f} В"],
+            ["Конечное напряжение на батарее", f"{info['v_end']:.3f} В"],
+            ["Принятая (отданная) ёмкость", f"{info['cap_ah']:.3f} А·ч"],
+            ["Принятая (отданная) энергия", f"{info['energy_wh']:.3f} Вт·ч"],
         ]
-        table = Table(cycle_rows, colWidths=[9 * cm, 9 * cm])
-        table.setStyle(TableStyle([
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-            ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
-        ]))
-        story.append(table)
+        story.append(_styled_table(cycle_rows, [9 * cm, 9 * cm]))
         story.append(Spacer(1, 6))
-
         for path in save_cycle_plots(cycle, idx, dt, plots_dir):
-            story.append(Image(path, width=17 * cm, height=7 * cm))
+            story.append(Image(path, width=17 * cm, height=6.8 * cm))
             story.append(Spacer(1, 4))
         story.append(PageBreak())
 
-    story.append(Paragraph("Общие графики", styles["Heading2"]))
+    # --- Общие графики --------------------------------------------------------
+    story.append(Paragraph("Общие графики за всё время тестирования",
+                           styles["Heading2"]))
     for path in save_overall_plots(rows, dt, plots_dir):
-        story.append(Image(path, width=17 * cm, height=6 * cm))
+        story.append(Image(path, width=17 * cm, height=6.4 * cm))
         story.append(Spacer(1, 4))
 
     doc.build(story)

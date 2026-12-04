@@ -35,35 +35,44 @@ def _fmt_hms(seconds):
 
 
 def _series(rows, dt):
-    """Готовит числовые ряды для построения графиков по набору строк Data.
+    """Готовит числовые ряды для графиков, нормализуя время и корректно считая энергию."""
 
-    Возвращает: t (с), v (В), i (А, модуль), p (Вт), cap (А·ч),
-    energy (Вт·ч, интеграл мощности методом трапеций), exttmp, inTmp,
-    vin (В), iin (А), cells {имя: [В]}.
-    """
-    t0 = time_to_seconds(rows[0]["Time(h/m/s)"])
-    t = [time_to_seconds(r["Time(h/m/s)"]) - t0 for r in rows]
+    # 1. Нормализуем время, чтобы убрать баги с прыжками в логе
+    t = [idx * dt for idx in range(len(rows))]
+
     v = [float(r["Vout(mv)"]) / 1000.0 for r in rows]
-    i = [abs(float(r["Iout(mA)"])) / 1000.0 for r in rows]
-    p = [vi * ii for vi, ii in zip(v, i)]
+
+    # Для графиков тока и мощности используем модуль (как требует ТЗ)
+    i_abs = [abs(float(r["Iout(mA)"])) / 1000.0 for r in rows]
+    p_abs = [vi * ii for vi, ii in zip(v, i_abs)]
+
+    # Для интеграла энергии используем реальный ток (со знаком минус при разряде)
+    i_signed = [float(r["Iout(mA)"]) / 1000.0 for r in rows]
+    p_signed = [vi * ii for vi, ii in zip(v, i_signed)]
+
     cap = [float(r["Capa(mah)"]) / 1000.0 for r in rows]
-    # Интеграл мощности по времени (метод трапеций), Вт·ч
+
+    # Интеграл мощности по времени (метод трапеций), Вт·ч (теперь энергия будет расти и падать)
     energy = [0.0]
-    for a, b in zip(p, p[1:]):
+    for a, b in zip(p_signed, p_signed[1:]):
         energy.append(energy[-1] + (a + b) / 2.0 * dt / 3600.0)
+
     exttmp = [float(r["exttmp(C)"]) for r in rows]
     intmp = [float(r["inTmp(C)"]) for r in rows]
     vin = [float(r["Vin(mv)"]) / 1000.0 for r in rows]
     iin = [abs(float(r["Iin(mA)"])) / 1000.0 for r in rows]
-    import re  # добавить в импорты report.py, если ещё нет
 
+    import re
     cell_keys = sorted(
         (k for k in rows[0] if re.fullmatch(r"B\d+\(mv\)", k)),
         key=lambda k: int(re.search(r"\d+", k).group()),
     )
 
     cells = {k: [float(r[k]) / 1000.0 for r in rows] for k in cell_keys}
-    return {"t": t, "v": v, "i": i, "p": p, "cap": cap, "energy": energy,
+
+    # Обрати внимание: ключ "i" теперь содержит модуль (для графиков),
+    # а энергия считается по реальному току.
+    return {"t": t, "v": v, "i": i_abs, "p": p_abs, "cap": cap, "energy": energy,
             "exttmp": exttmp, "intmp": intmp, "vin": vin, "iin": iin,
             "cells": cells}
 

@@ -147,32 +147,32 @@ def _raw_chunks(rows: list, dt: int, gap_factor: int = 2) -> list:
 
 
 def split_cycles(rows: list, dt: int, threshold: float = REST_MAX_CURRENT) -> list:
-    """Выделяет из секции Data рабочие циклы заряда/разряда АКБ.
-
-    По ТЗ рабочий цикл всегда начинается с отметки 0:0:0, а между циклами
-    бывают состояния покоя (начинаются с произвольной отметки времени) и
-    «баг прошивки»: время в начале покоя может прыгать в обе стороны.
-    Алгоритм:
-      1) поток режется на куски по границам времени (_raw_chunks);
-      2) куски с нулевым током (покой) отбрасываются;
-      3) активный кусок, начавшийся с ненулевой отметки, приклеивается к
-         текущему циклу — так переживаются пропуски записей внутри цикла;
-      4) новый цикл открывает кусок, начинающийся с 0:0:0.
-    """
+    """Выделяет рабочие циклы. Без отрезания хвостов CV-фазы."""
     if not rows:
         return []
     cycles = []
     current = None
     for chunk in _raw_chunks(rows, dt):
         starts_at_zero = time_to_seconds(chunk[0]["Time(h/m/s)"]) == 0
-        active = is_active_cycle(chunk, threshold)
+
+        # Считаем максимальный ток в куске
+        max_current = max(abs(float(r["Iout(mA)"])) for r in chunk) if chunk else 0
+
+        # Если кусок начинается с нуля, это точно новый цикл
         if starts_at_zero:
             if current is not None:
                 cycles.append(current)
-            current = list(chunk) if active else None
-        elif active and current is not None:
+            current = list(chunk)
+        # Если ток есть, приклеиваем к текущему
+        elif max_current > threshold and current is not None:
             current.extend(chunk)
-        # прочие куски — покой или данные до начала первого цикла
+        # Если ток упал (CV-фаза), но это не разрыв по времени, приклеиваем тоже
+        elif max_current <= threshold and current is not None:
+            current.extend(chunk)
+        # Если это просто мусор до начала первого цикла
+        elif current is None:
+            continue
+
     if current is not None:
         cycles.append(current)
     return cycles

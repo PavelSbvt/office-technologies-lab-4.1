@@ -1,0 +1,71 @@
+import sys
+from pathlib import Path
+
+from parser.parser import (
+    parse_log_file, parse_items, parse_data, parse_int_res,
+    detect_dt, split_cycles, is_active_cycle,
+)
+from core.calculations import build_totals
+from core.report import build_pdf
+from utils.output_rich import Rich
+
+
+def process_file(filepath):
+    """Полный цикл обработки одного файла: парсинг, расчёт, PDF."""
+    Rich.simple_log(f"Обработка файла {filepath}")
+    sections = parse_log_file(filepath)
+
+    items = parse_items(sections.get("Items", []))
+    header, rows = parse_data(sections.get("Data", []))
+    int_res = parse_int_res(sections.get("End", []))
+
+    if not rows:
+        raise ValueError("В секции Data нет данных")
+    if int_res:
+        items.append({"key": "IntRes", "value": " ".join(str(x) for x in int_res), "units": "mΩ"})
+
+    dt = detect_dt(rows)
+    Rich.debug_log(f"Колонок в Data: {len(header)}, строк: {len(rows)}, dt={dt} с")
+
+    all_cycles = split_cycles(rows, dt)
+    active = [c for c in all_cycles if is_active_cycle(c)]
+    Rich.simple_log(f"Всего кусков: {len(all_cycles)}, рабочих циклов: {len(active)}")
+
+    totals = build_totals(active, items, dt)
+    Rich.print_table(
+        "Итоги",
+        ["Показатель", "Значение"],
+        [
+            ["Зарядная ёмкость", f"{totals['cap_chg_avg']:.3f} А·ч"],
+            ["Разрядная ёмкость", f"{totals['cap_dsc_avg']:.3f} А·ч"],
+            ["Зарядная энергия", f"{totals['ene_chg_avg']:.3f} Вт·ч"],
+            ["Разрядная энергия", f"{totals['ene_dsc_avg']:.3f} Вт·ч"],
+            ["Циклов заряда", f"{totals['cyc_chg']} (полных {totals['cyc_chg_full']})"],
+            ["Циклов разряда", f"{totals['cyc_dsc']} (полных {totals['cyc_dsc_full']})"],
+            ["Общее время", f"{totals['time_total']:.0f} с"],
+        ],
+    )
+
+    base = Path(filepath).with_suffix("")
+    plots_dir = base.parent / "plots"
+    pdf_path = base.parent / f"{base.name}_report.pdf"
+    build_pdf(items, rows, active, dt, totals, str(pdf_path), str(plots_dir))
+    Rich.success_log(f"PDF сохранён: {pdf_path}")
+    return pdf_path
+
+
+def main():
+    from gui.gui import run_gui
+    run_gui(process_file)
+
+    default = Path("resources/2024-09-16_21-23-32.tsv")
+    filepath = sys.argv[1] if len(sys.argv) > 1 else str(default)
+
+    try:
+        process_file(filepath)
+    except Exception as exc:
+        Rich.log_error("Ошибка обработки", str(exc))
+
+
+if __name__ == "__main__":
+    main()

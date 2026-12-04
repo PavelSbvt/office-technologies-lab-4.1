@@ -1,41 +1,50 @@
+"""Расчёт итоговых показателей тестирования АКБ по выделенным циклам."""
+
 from parser.parser import time_to_seconds
 
 
 def cycle_kind(cycle):
-    """Определяет тип цикла (charge/discharge) по среднему току."""
+    """Определяет тип цикла (charge/discharge) по знаку среднего тока.
+
+    Ток заряда положительный, ток разряда — отрицательный.
+    """
     avg = sum(float(r["Iout(mA)"]) for r in cycle) / len(cycle)
     return "charge" if avg > 0 else "discharge"
 
 
-def cycle_duration(cycle):
-    """Длительность цикла в секундах."""
-    t0 = time_to_seconds(cycle[0]["Time(h/m/s)"])
-    t1 = time_to_seconds(cycle[-1]["Time(h/m/s)"])
-    return t1 - t0
+def cycle_duration(cycle, dt):
+    """Длительность цикла в секундах.
+
+    Считается как (N-1)*dt, где N — число записей: интервал записи постоянен,
+    а «сырое» время в логе может сбрасываться/прыгать, поэтому разница
+    последней и первой отметок времени ненадёжна.
+    """
+    return max(len(cycle) - 1, 0) * dt
+
+
+def cycle_energy_wh(cycle, dt):
+    """Энергия цикла в ватт-часах (алгебраическая сумма)."""
+    # Берем реальный ток со знаком (без abs)
+    p = [float(r["Vout(mv)"]) / 1000.0 * float(r["Iout(mA)"]) / 1000.0 for r in cycle]
+    energy_ws = 0.0
+    for a, b in zip(p, p[1:]):
+        energy_ws += (a + b) / 2.0 * dt
+    # Приводим к модулю только для вывода в отчете, но считаем алгебраически
+    return abs(energy_ws) / 3600.0
 
 
 def cycle_capacity_ah(cycle):
-    """Ёмкость цикла в ампер-часах (по разнице Capa)."""
+    """Ёмкость цикла в ампер-часах."""
     cap0 = float(cycle[0]["Capa(mah)"])
     cap1 = float(cycle[-1]["Capa(mah)"])
     return abs(cap1 - cap0) / 1000.0
 
 
-def cycle_energy_wh(cycle, dt):
-    """Энергия цикла в ватт-часах как интеграл мощности по времени."""
-    energy = 0.0
-    for row in cycle:
-        v = float(row["Vout(mv)"]) / 1000.0
-        i = abs(float(row["Iout(mA)"])) / 1000.0
-        energy += v * i * dt / 3600.0
-    return energy
-
-
 def cycle_summary(cycle, dt):
-    """Сводка по одному циклу."""
+    """Сводка по одному циклу: тип, длительность, ёмкость, энергия, границы V."""
     return {
         "kind": cycle_kind(cycle),
-        "duration_s": cycle_duration(cycle),
+        "duration_s": cycle_duration(cycle, dt),
         "cap_ah": cycle_capacity_ah(cycle),
         "energy_wh": cycle_energy_wh(cycle, dt),
         "v_start": float(cycle[0]["Vout(mv)"]) / 1000.0,
@@ -44,18 +53,16 @@ def cycle_summary(cycle, dt):
 
 
 def is_full_cycle(cycle, items, kind):
-    """Проверяет, что цикл полный по критерию напряжения из ТЗ.
-
-    Для заряда: старт около минимального напряжения, конец — около максимального.
-    Для разряда — наоборот. Допуски: 10% на старт, 2% на конец.
-    """
+    """Проверяет полноту цикла."""
     params = {it["key"]: it for it in items}
     if "DV" not in params or "CV" not in params or "Cells" not in params:
         return False
-
-    cells = params["Cells"]["value"]
-    v_min = params["DV"]["value"] / 1000.0 * cells
-    v_max = params["CV"]["value"] / 1000.0 * cells
+    try:
+        cells = int(str(params["Cells"]["value"]).replace("S", ""))
+        v_min = float(params["DV"]["value"]) / 1000.0 * cells
+        v_max = float(params["CV"]["value"]) / 1000.0 * cells
+    except ValueError:
+        return False
 
     v_start = float(cycle[0]["Vout(mv)"]) / 1000.0
     v_end = float(cycle[-1]["Vout(mv)"]) / 1000.0
@@ -84,10 +91,21 @@ def average(values):
     return sum(values) / len(values) if values else 0.0
 
 
-def build_totals(cycles, items, dt):
+def total_testing_time(rows, dt):
+    """Общая продолжительность тестирования с нормализованной шкалой времени.
+
+    Разрывы между кусками (состояния покоя) считаются равными одному шагу
+    записи dt — допущение из ТЗ. Итого: (N-1)*dt для N строк секции Data.
+    """
+    return max(len(rows) - 1, 0) * dt
+
+
+def build_totals(cycles, items, dt, rows=None):
     """Считает итоговую статистику по всем рабочим циклам.
 
     Возвращает словарь со средними, разбросами и счётчиками циклов.
+    Ёмкость/энергия усредняются по всем фактическим циклам соответствующего
+    типа; длительность — только по полным циклам (согласно ТЗ).
     """
     summaries = [cycle_summary(c, dt) for c in cycles]
 
@@ -103,7 +121,8 @@ def build_totals(cycles, items, dt):
         if s["kind"] == "discharge" and is_full_cycle(c, items, "discharge")
     ]
 
-    total_time = sum(s["duration_s"] for s in summaries)
+    time_total = total_testing_time(rows, dt) if rows else sum(
+        s["duration_s"] for s in summaries)
 
     return {
         "summaries": summaries,
@@ -111,14 +130,17 @@ def build_totals(cycles, items, dt):
         "discharges": discharges,
         "full_charges": full_charges,
         "full_discharges": full_discharges,
-        "cap_chg_avg": average([s["cap_ah"] for s in charges]),
+        # Емкости в mAh (как требует ТЗ) и их разбросы
+        "cap_chg_avg_mah": average([s["cap_ah"] for s in charges]) * 1000.0,
         "cap_chg_spread": spread_percent([s["cap_ah"] for s in charges]),
-        "cap_dsc_avg": average([s["cap_ah"] for s in discharges]),
+        "cap_dsc_avg_mah": average([s["cap_ah"] for s in discharges]) * 1000.0,
         "cap_dsc_spread": spread_percent([s["cap_ah"] for s in discharges]),
-        "ene_chg_avg": average([s["energy_wh"] for s in charges]),
+        # Энергии в mWh (как требует ТЗ) и их разбросы
+        "ene_chg_avg_mwh": average([s["energy_wh"] for s in charges]) * 1000.0,
         "ene_chg_spread": spread_percent([s["energy_wh"] for s in charges]),
-        "ene_dsc_avg": average([s["energy_wh"] for s in discharges]),
+        "ene_dsc_avg_mwh": average([s["energy_wh"] for s in discharges]) * 1000.0,
         "ene_dsc_spread": spread_percent([s["energy_wh"] for s in discharges]),
+        # Длительности полных циклов
         "time_chg_avg": average([s["duration_s"] for s in full_charges]),
         "time_chg_spread": spread_percent([s["duration_s"] for s in full_charges]),
         "time_dsc_avg": average([s["duration_s"] for s in full_discharges]),
@@ -127,5 +149,5 @@ def build_totals(cycles, items, dt):
         "cyc_chg_full": len(full_charges),
         "cyc_dsc": len(discharges),
         "cyc_dsc_full": len(full_discharges),
-        "time_total": total_time,
+        "time_total": time_total,
     }
